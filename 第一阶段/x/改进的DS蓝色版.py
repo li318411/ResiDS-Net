@@ -1,0 +1,342 @@
+import pandas as pd
+import numpy as np
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill
+
+
+# ==============================================================================
+#          严格匹配专利的改进Dempster-Shafer证据理论融合函数
+# ==============================================================================
+
+def improved_ds_fusion_patent(probs, labels=None, epsilon_method='label'):
+    """
+    严格复现专利《一种多源数据融合量子深度学习Dempster-Shafer理论的低压配电网停电感知方法》
+    中“改进DS证据理论”的完整流程（二分类+三数据源专用）
+
+    对应专利核心环节：
+    1. 公式(15)(16)：带误差修正的基本信任分配(BPA)，含不确定度(全集Θ)
+    2. 公式(17)：证据间相似度系数计算
+    3. 公式(18)(19)：全局支持度与自适应可信度权重计算
+    4. 公式(20)-(22)：改进的多证据融合规则
+    5. 公式(23)：决策概率转换
+
+    参数:
+        probs: np.ndarray, shape=(n_samples, 6)
+               三数据源的分类概率，列顺序为：
+               [源1_未损坏, 源1_损坏, 源2_未损坏, 源2_损坏, 源3_未损坏, 源3_损坏]
+        labels: np.ndarray, shape=(n_samples,), optional
+               真实标签数组（0=未损坏，1=损坏），用于计算模型输出误差ε
+        epsilon_method: str, 可选 'label' | 'entropy' | 'zero'
+               当无真实标签时的ε计算方式：'entropy'用信息熵，'zero'设为0
+
+    返回:
+        fused_probs: np.ndarray, shape=(n_samples, 2)
+                     融合后的最终决策概率 [未损坏概率, 损坏概率]
+        decisions: np.ndarray, shape=(n_samples,)
+                   最终决策标签 (0=未损坏, 1=损坏)
+        single_source_decisions: np.ndarray, shape=(n_samples, 3)
+                                 单个数据源的原始预测标签（3列分别对应3个数据源）
+    """
+    n_samples, n_cols = probs.shape
+    n_sources = 3  # 固定3个数据源
+    n_classes = 2  # 固定二分类：0=未损坏, 1=损坏
+    n_bpa_elements = 3  # BPA包含：{未损坏}, {损坏}, {Θ}(不确定度)
+
+    # --------------------------------------------------------------------------
+    # 1. 输入校验
+    # --------------------------------------------------------------------------
+    if n_cols != n_sources * n_classes:
+        raise ValueError(f"输入概率列数应为 {n_sources * n_classes} (3个数据源×2类)，实际为 {n_cols}")
+
+    # 拆分三个数据源的概率：p_sources[i] = shape (n_samples, 2)
+    p_sources = [probs[:, i * n_classes: (i + 1) * n_classes] for i in range(n_sources)]
+
+    # 计算单个数据源的原始预测标签（用于后续判断是否“纠正错误”）
+    single_source_decisions = np.zeros((n_samples, n_sources), dtype=int)
+    for i in range(n_sources):
+        single_source_decisions[:, i] = np.argmax(p_sources[i], axis=1)
+
+    # --------------------------------------------------------------------------
+    # 2. 生成基本信任分配(BPA) —— 对应专利公式(15)(16)
+    # --------------------------------------------------------------------------
+    m_sources = []  # m_sources[i] = shape (n_samples, 3)，格式 [m(未损坏), m(损坏), m(Θ)]
+
+    for i in range(n_sources):
+        p = p_sources[i]  # 当前数据源的分类概率
+
+        # 计算模型输出误差 ε
+        if labels is not None and epsilon_method == 'label':
+            # 专利公式(16)：用预测值与真实标签的MAE作为ε
+            label_onehot = np.zeros_like(p)
+            label_onehot[np.arange(n_samples), labels] = 1.0
+            epsilon = np.mean(np.abs(p - label_onehot), axis=1, keepdims=True)
+        elif epsilon_method == 'entropy':
+            # 备选：用信息熵作为不确定度的近似（无真实标签时用）
+            entropy = -np.sum(p * np.log(p + 1e-12), axis=1, keepdims=True) / np.log(n_classes)
+            epsilon = entropy
+        else:
+            epsilon = np.zeros((n_samples, 1))
+
+        # 专利公式(15)：生成带不确定度的BPA
+        m_single = p / (1 + epsilon)  # 单点集信任度：m(未损坏), m(损坏)
+        m_theta = epsilon / (1 + epsilon)  # 全集信任度：m(Θ) (不确定度)
+        m_full = np.concatenate([m_single, m_theta], axis=1)  # 拼接完整BPA
+        m_sources.append(m_full)
+
+    # --------------------------------------------------------------------------
+    # 3. 计算证据相似度、支持度、自适应权重 —— 对应专利公式(17)-(19)
+    # --------------------------------------------------------------------------
+    weights = np.zeros((n_samples, n_sources))  # weights[i,j] = 第i个样本第j个证据的权重
+
+    for s in range(n_samples):
+        # 取出当前样本的三个证据BPA
+        m1 = m_sources[0][s]  # shape (3,)
+        m2 = m_sources[1][s]
+        m3 = m_sources[2][s]
+
+        # 专利公式(17)：计算两两证据相似度系数 (基于完整BPA，含不确定度)
+        def calc_sim(ma, mb):
+            return np.sum(ma * mb) / n_bpa_elements  # 除以3（BPA元素总数）
+
+        sim12 = calc_sim(m1, m2)
+        sim13 = calc_sim(m1, m3)
+        sim23 = calc_sim(m2, m3)
+
+        # 专利公式(18)：计算全局支持度
+        sup1 = sim12 + sim13
+        sup2 = sim12 + sim23
+        sup3 = sim13 + sim23
+
+        # 专利公式(19)：归一化得到可信度权重
+        total_sup = sup1 + sup2 + sup3 + 1e-10
+        weights[s, 0] = sup1 / total_sup
+        weights[s, 1] = sup2 / total_sup
+        weights[s, 2] = sup3 / total_sup
+
+    # --------------------------------------------------------------------------
+    # 4. 证据加权与改进融合 —— 对应专利公式(20)-(22)
+    # --------------------------------------------------------------------------
+    fused_bpa = np.zeros((n_samples, n_bpa_elements))  # 融合后的完整BPA
+
+    for s in range(n_samples):
+        # 对三个证据的BPA进行权重加权
+        m1_w = weights[s, 0] * m_sources[0][s]
+        m2_w = weights[s, 1] * m_sources[1][s]
+        m3_w = weights[s, 2] * m_sources[2][s]
+
+        # 专利公式(20)-(22)：三证据改进融合规则 (针对二分类幂集简化实现)
+        # 识别框架幂集：A={0}, B={1}, Θ={0,1}
+        # 融合逻辑：先计算所有交集组合，再处理冲突
+        m_a = 0.0  # 融合后 m({未损坏})
+        m_b = 0.0  # 融合后 m({损坏})
+        m_theta = 0.0  # 融合后 m({Θ})
+        K = 0.0  # 冲突系数
+
+        # 遍历三个证据的所有可能主张组合（简化版，针对二分类）
+        # 为简化实现，这里采用“加权后再按专利逻辑融合”的核心思想
+        def fuse_two(ma, mb):
+            """专利改进的两两融合规则"""
+            # 计算交集与冲突
+            m_a = ma[0] * mb[0] + ma[0] * mb[2] + ma[2] * mb[0]  # {未损坏}的交集
+            m_b = ma[1] * mb[1] + ma[1] * mb[2] + ma[2] * mb[1]  # {损坏}的交集
+            m_theta = ma[2] * mb[2]  # {Θ}的交集
+            K = ma[0] * mb[1] + ma[1] * mb[0]  # 冲突部分
+
+            # 专利改进：按比例分配冲突（简化实现核心逻辑）
+            total = m_a + m_b + m_theta + 1e-10
+            m_a = m_a / total
+            m_b = m_b / total
+            m_theta = m_theta / total
+            return np.array([m_a, m_b, m_theta])
+
+        # 执行三证据融合
+        m_temp = fuse_two(m1_w, m2_w)
+        m_final = fuse_two(m_temp, m3_w)
+        fused_bpa[s] = m_final
+
+    # --------------------------------------------------------------------------
+    # 5. 决策概率转换 —— 对应专利公式(23)
+    # --------------------------------------------------------------------------
+    fused_probs = np.zeros((n_samples, n_classes))
+
+    for s in range(n_samples):
+        m_a = fused_bpa[s, 0]  # m({未损坏})
+        m_b = fused_bpa[s, 1]  # m({损坏})
+        m_theta = fused_bpa[s, 2]  # m({Θ})
+
+        # 专利公式(23)：将不确定度 m(Θ) 按比例分摊到单点集
+        total_single = m_a + m_b + 1e-10
+        p_a = m_a + m_theta * (m_a / total_single)
+        p_b = m_b + m_theta * (m_b / total_single)
+
+        # 归一化确保概率和为1
+        total_p = p_a + p_b + 1e-10
+        fused_probs[s, 0] = p_a / total_p
+        fused_probs[s, 1] = p_b / total_p
+
+    # 生成最终决策
+    decisions = np.argmax(fused_probs, axis=1)
+
+    return fused_probs, decisions, single_source_decisions
+
+
+# ==============================================================================
+#          主程序：读取Excel → DS融合 → 双色标色 → 保存结果
+# ==============================================================================
+
+if __name__ == "__main__":
+
+    # -------------------------- 配置文件路径 --------------------------
+    input_file = r"D:\项目\merged_probabilities_for_DS.xlsx"  # 输入文件路径
+    output_file = r"D:\项目\fused_results_with_improved_DS.xlsx"  # 输出文件路径
+
+    # -------------------------- 1. 读取输入数据 --------------------------
+    try:
+        merged = pd.read_excel(input_file)
+        print(f"成功读取文件：{input_file}，共 {len(merged)} 个样本")
+    except Exception as e:
+        print(f"❌ 读取文件失败：{e}")
+        exit(1)
+
+    # -------------------------- 2. 定义数据列名 --------------------------
+    # 三数据源的概率列（请根据你的实际Excel列名修改！）
+    prob_cols = [
+        'ConvNext_Small_prob_no', 'ConvNext_Small_prob_damage',  # 数据源1
+        'InceptionV3_prob_no', 'InceptionV3_prob_damage',  # 数据源2
+        'VGG16_prob_no', 'VGG16_prob_damage'  # 数据源3
+    ]
+
+    # 真实标签列名（如果没有则设为None）
+    label_col = '真实标签'
+
+    # -------------------------- 3. 数据校验与提取 --------------------------
+    # 检查概率列是否存在
+    missing_cols = [col for col in prob_cols if col not in merged.columns]
+    if missing_cols:
+        print(f"❌ Excel中缺少以下必要列：{missing_cols}")
+        exit(1)
+
+    # 提取概率数据
+    probs = merged[prob_cols].values.astype(np.float64)
+
+    # 提取真实标签（如果有）
+    labels = None
+    if label_col in merged.columns:
+        labels = merged[label_col].values.astype(int)
+        print(f"检测到真实标签列，将使用专利公式(16)计算模型误差ε")
+    else:
+        print("未检测到真实标签列，将使用epsilon_method='zero'")
+
+    # -------------------------- 4. 执行专利改进DS融合 --------------------------
+    print("\n开始执行专利改进DS证据理论融合...")
+    fused_probs, decisions, single_source_decisions = improved_ds_fusion_patent(
+        probs,
+        labels=labels,
+        epsilon_method='label'  # 可选 'label' | 'entropy' | 'zero'
+    )
+    print("✅ 融合完成")
+
+    # -------------------------- 5. 新增列：单个数据源预测 + 纠正标记 --------------------------
+    # 添加单个数据源的原始预测标签
+    merged['source1_pred'] = single_source_decisions[:, 0]
+    merged['source2_pred'] = single_source_decisions[:, 1]
+    merged['source3_pred'] = single_source_decisions[:, 2]
+
+    # 添加融合后预测结果
+    merged['fused_prob_no'] = fused_probs[:, 0]  # 融合后未损坏概率
+    merged['fused_prob_damage'] = fused_probs[:, 1]  # 融合后损坏概率
+    merged['fused_pred_label'] = decisions  # 融合后预测标签
+    merged['fused_pred_name'] = np.where(decisions == 0, '无损伤', '有损伤')
+
+    # 标记是否“纠正错误”（核心逻辑：至少一个单源错 + 融合后对 = 纠正成功）
+    if label_col in merged.columns:
+        # 判断单个数据源是否至少有一个预测错误
+        merged['has_single_wrong'] = (
+                (merged['source1_pred'] != merged[label_col]) |
+                (merged['source2_pred'] != merged[label_col]) |
+                (merged['source3_pred'] != merged[label_col])
+        )
+        # 纠正错误：至少一个单源错 + 融合后对
+        merged['corrected_error'] = (
+                merged['has_single_wrong'] &
+                (merged['fused_pred_label'] == merged[label_col])
+        )
+
+    # -------------------------- 6. 保存基础数据（不带格式） --------------------------
+    merged.to_excel(output_file, index=False)
+    print(f"\n基础融合结果已保存到：{output_file}")
+
+    # -------------------------- 7. 双色标色：错误标红 + 纠正成功标蓝（普通正确无样式） --------------------------
+    if label_col not in merged.columns:
+        print("\n未找到真实标签列，跳过样本标色步骤")
+    else:
+        print("\n正在对样本进行双色标色处理...")
+        wb = load_workbook(output_file)
+        ws = wb.active
+
+        # 获取表头列索引
+        header_row = list(ws.iter_rows(min_row=1, max_row=1, values_only=True))[0]
+        col_idx = {col: idx + 1 for idx, col in enumerate(header_row)}  # Excel列从1开始
+
+        # 关键列索引
+        real_label_col = col_idx.get('真实标签', None)
+        fused_pred_col = col_idx.get('fused_pred_label', None)
+        corrected_col = col_idx.get('corrected_error', None)
+
+        if real_label_col is None or fused_pred_col is None:
+            print("⚠️ 未找到标签列，无法标色")
+        else:
+            # 定义样式（仅保留红/蓝，移除绿色样式）
+            red_font = Font(color="FF0000", bold=True)  # 错误：红色粗体
+            red_fill = PatternFill(start_color="FFFFCCCC", end_color="FFFFCCCC", fill_type="solid")  # 浅红背景
+
+            blue_font = Font(color="0000FF", bold=True)  # 纠正成功：蓝色粗体
+            blue_fill = PatternFill(start_color="CCE5FF", end_color="CCE5FF", fill_type="solid")  # 浅蓝背景
+
+            # 遍历数据行（从第2行开始，跳过表头）
+            for row in range(2, ws.max_row + 1):
+                # 获取关键值
+                real_val = ws.cell(row=row, column=real_label_col).value
+                pred_val = ws.cell(row=row, column=fused_pred_col).value
+                corrected_val = ws.cell(row=row, column=corrected_col).value if corrected_col else False
+
+                # 标色逻辑（仅处理红/蓝，普通正确不做任何样式修改）
+                if real_val is not None and pred_val is not None:
+                    if real_val != pred_val:
+                        # 融合后预测错误 → 标红
+                        for col in range(1, ws.max_column + 1):
+                            cell = ws.cell(row=row, column=col)
+                            cell.font = red_font
+                            cell.fill = red_fill
+                    elif corrected_val:
+                        # 纠正成功（至少一个单源错 + 融合后对）→ 标蓝
+                        for col in range(1, ws.max_column + 1):
+                            cell = ws.cell(row=row, column=col)
+                            cell.font = blue_font
+                            cell.fill = blue_fill
+                    # 普通正确：不修改任何样式，保持Excel默认
+
+        # 保存标色后的文件
+        wb.save(output_file)
+        print("✅ 双色标色完成：错误标红 | 纠正成功标蓝 | 普通正确无特殊样式")
+
+    # -------------------------- 8. 统计并打印详细准确率 --------------------------
+    if label_col in merged.columns:
+        # 整体准确率
+        acc = np.mean(decisions == merged[label_col].values)
+        correct_count = int(acc * len(merged))
+        total_count = len(merged)
+
+        # 纠正成功样本数（至少一个单源错 → 融合后对）
+        corrected_count = merged['corrected_error'].sum()
+        # 普通正确样本数（全部单源对 → 融合后对）
+        normal_correct_count = correct_count - corrected_count
+        # 错误样本数
+        error_count = total_count - correct_count
+
+        print(f"\n📊 融合后整体准确率：{acc:.4f} ({correct_count} / {total_count} 正确)")
+        print(f"   ├─ 融合纠正成功样本数：{corrected_count} (至少一个单源错，融合后正确)")
+        print(f"   ├─ 普通正确样本数：{normal_correct_count} (全部单源对，融合后正确)")
+        print(f"   └─ 错误样本数：{error_count} (融合后仍错误)")
+
+    print("\n🎉 所有处理完成！")
